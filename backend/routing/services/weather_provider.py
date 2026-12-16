@@ -1,8 +1,9 @@
-"""Open-Meteo hourly weather forecast provider with batching, unit normalization, and caching."""
+"""Hourly weather forecast provider (Open-Meteo primary, MET Norway fallback)."""
 
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
@@ -14,19 +15,29 @@ from routing.services.risk_engine import evaluate_checkpoint_risk
 
 logger = logging.getLogger("routing")
 
-WEATHER_CACHE_TTL_SECONDS: int = 900  # 15 minutes
+WEATHER_CACHE_TTL_SECONDS: int = 1800  # 30 minutes
 MAX_BATCH_COORDINATES: int = 40
-DEFAULT_FORECAST_DAYS: int = 7
+DEFAULT_FORECAST_DAYS: int = 4
+MET_NORWAY_URL: str = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+MET_NORWAY_HEADERS: dict[str, str] = {
+    "User-Agent": "RouteGuardAI/1.0 (https://github.com/sujatamil2006-star/Routeguard-ai)"
+}
 
 WEATHER_LIMITATIONS_NOTE: str = (
-    "Weather forecasts use Open-Meteo hourly gridded model data (up to 7 days) "
-    "matched to each checkpoint's nearest hour."
+    "Weather forecasts use Open-Meteo hourly gridded model data (with automatic "
+    "MET Norway Locationforecast fallback on rate limits), matched to each "
+    "checkpoint's nearest hour."
 )
 
 
 def _round_coord_key(lat: float, lon: float) -> tuple[float, float]:
-    """Round coordinates to 3 decimals (~110m) for cache/batch deduplication."""
+    """Round coordinates to 3 decimals (~110m) for lookup mapping."""
     return (round(float(lat), 3), round(float(lon), 3))
+
+
+def _round_grid_key(lat: float, lon: float) -> tuple[float, float]:
+    """Round coordinates to 2 decimals (~1.1 km) for API batch/cache efficiency."""
+    return (round(float(lat), 2), round(float(lon), 2))
 
 
 def _convert_wind_to_mph(value: float | None, unit: str | None) -> float | None:
@@ -75,7 +86,7 @@ def _convert_temp_to_f(value: float | None, unit: str | None) -> float | None:
 
 
 def _parse_utc_hour_key(time_str: str) -> str:
-    """Normalize an Open-Meteo ISO timestamp string to 'YYYY-MM-DDTHH:00Z'."""
+    """Normalize an ISO timestamp string to 'YYYY-MM-DDTHH:00Z'."""
     dt = datetime.fromisoformat(time_str.replace("Z", "+00:00"))
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
@@ -138,43 +149,78 @@ def _normalize_location_forecast(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def fetch_hourly_forecasts(
-    coordinates: Sequence[tuple[float, float]],
-    *,
-    forecast_days: int = DEFAULT_FORECAST_DAYS,
+def _normalize_met_norway_forecast(raw: dict[str, Any], lat: float, lon: float) -> dict[str, Any]:
+    """Normalize MET Norway Locationforecast compact response into our hourly index."""
+    timeseries = ((raw.get("properties") or {}).get("timeseries")) or []
+    hours_by_timestamp: dict[str, dict[str, Any]] = {}
+
+    for entry in timeseries:
+        time_str = entry.get("time")
+        if not isinstance(time_str, str):
+            continue
+        hour_key = _parse_utc_hour_key(time_str)
+        data = entry.get("data") or {}
+        instant = (data.get("instant") or {}).get("details") or {}
+
+        raw_wind_ms = instant.get("wind_speed")
+        raw_temp_c = instant.get("air_temperature")
+
+        next_1h = data.get("next_1_hours") or {}
+        next_6h = data.get("next_6_hours") or {}
+        precip_mm: float | None = None
+        symbol_code = ""
+
+        if "precipitation_amount" in (next_1h.get("details") or {}):
+            precip_mm = next_1h["details"]["precipitation_amount"]
+            symbol_code = str((next_1h.get("summary") or {}).get("symbol_code") or "")
+        elif "precipitation_amount" in (next_6h.get("details") or {}):
+            raw_6h = next_6h["details"]["precipitation_amount"]
+            precip_mm = (float(raw_6h) / 6.0) if raw_6h is not None else None
+            symbol_code = str((next_6h.get("summary") or {}).get("symbol_code") or "")
+
+        rain_in_hr: float | None = None
+        snow_in_hr: float | None = None
+        if precip_mm is not None:
+            precip_in = float(precip_mm) / 25.4
+            sym = symbol_code.lower()
+            if "snow" in sym and "sleet" not in sym:
+                rain_in_hr = 0.0
+                snow_in_hr = round(precip_in * 10.0, 4)  # standard 10:1 snow-to-liquid ratio
+            elif "sleet" in sym:
+                rain_in_hr = round(precip_in * 0.5, 4)
+                snow_in_hr = round(precip_in * 5.0, 4)
+            else:
+                rain_in_hr = round(precip_in, 4)
+                snow_in_hr = 0.0
+
+        hours_by_timestamp[hour_key] = {
+            "timestamp": hour_key,
+            "wind_mph": _convert_wind_to_mph(raw_wind_ms, "m/s"),
+            "rain_in_hr": rain_in_hr,
+            "snow_in_hr": snow_in_hr,
+            "temp_f": _convert_temp_to_f(raw_temp_c, "°C"),
+            "weather_code": None,
+        }
+
+    return {
+        "latitude": lat,
+        "longitude": lon,
+        "hours_by_timestamp": hours_by_timestamp,
+    }
+
+
+def _fetch_from_open_meteo(
+    grid_keys: list[tuple[float, float]],
+    forecast_days: int,
 ) -> dict[tuple[float, float], dict[str, Any]]:
-    """Fetch hourly weather forecasts for a sequence of (lat, lon) points.
-
-    Returns a mapping from rounded (lat, lon) keys to normalized hourly forecast dicts.
-    """
-    unique_keys: list[tuple[float, float]] = []
-    seen: set[tuple[float, float]] = set()
-    for lat, lon in coordinates:
-        key = _round_coord_key(lat, lon)
-        if key not in seen:
-            seen.add(key)
-            unique_keys.append(key)
-
-    forecasts: dict[tuple[float, float], dict[str, Any]] = {}
-    uncached_keys: list[tuple[float, float]] = []
-
-    for key in unique_keys:
-        cache_key = f"weather:{forecast_days}:{key[0]:.3f},{key[1]:.3f}"
-        cached = cache.get(cache_key)
-        if cached is not None:
-            forecasts[key] = cached
-        else:
-            uncached_keys.append(key)
-
-    if not uncached_keys:
-        return forecasts
-
+    """Fetch batched forecasts from Open-Meteo for uncached grid keys."""
     base_url = getattr(settings, "OPEN_METEO_BASE_URL", "https://api.open-meteo.com/v1")
+    results: dict[tuple[float, float], dict[str, Any]] = {}
 
-    for start in range(0, len(uncached_keys), MAX_BATCH_COORDINATES):
-        batch = uncached_keys[start : start + MAX_BATCH_COORDINATES]
-        lat_param = ",".join(f"{pt[0]:.3f}" for pt in batch)
-        lon_param = ",".join(f"{pt[1]:.3f}" for pt in batch)
+    for start in range(0, len(grid_keys), MAX_BATCH_COORDINATES):
+        batch = grid_keys[start : start + MAX_BATCH_COORDINATES]
+        lat_param = ",".join(f"{pt[0]:.2f}" for pt in batch)
+        lon_param = ",".join(f"{pt[1]:.2f}" for pt in batch)
 
         data = request_json(
             "GET",
@@ -211,19 +257,108 @@ def fetch_hourly_forecasts(
             )
 
         for key, raw_item in zip(batch, raw_items):
-            if not isinstance(raw_item, dict):
-                continue
-            normalized = _normalize_location_forecast(raw_item)
-            forecasts[key] = normalized
-            cache_key = f"weather:{forecast_days}:{key[0]:.3f},{key[1]:.3f}"
+            if isinstance(raw_item, dict):
+                results[key] = _normalize_location_forecast(raw_item)
+
+    return results
+
+
+def _fetch_single_met_norway(key: tuple[float, float]) -> tuple[tuple[float, float], dict[str, Any]]:
+    lat, lon = key
+    data = request_json(
+        "GET",
+        MET_NORWAY_URL,
+        params={"lat": f"{lat:.2f}", "lon": f"{lon:.2f}"},
+        headers=MET_NORWAY_HEADERS,
+        service_name="MET Norway Weather",
+    )
+    if not isinstance(data, dict):
+        raise ExternalServiceError(
+            "MET Norway Weather returned an invalid response.",
+            status_code=502,
+            code="upstream_invalid_payload",
+        )
+    return key, _normalize_met_norway_forecast(data, lat, lon)
+
+
+def _fetch_from_met_norway(
+    grid_keys: list[tuple[float, float]],
+) -> dict[tuple[float, float], dict[str, Any]]:
+    """Fetch hourly forecasts concurrently from MET Norway fallback API."""
+    results: dict[tuple[float, float], dict[str, Any]] = {}
+    max_workers = min(6, max(1, len(grid_keys)))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(_fetch_single_met_norway, key): key for key in grid_keys}
+        for future in as_completed(futures):
+            key, normalized = future.result()
+            results[key] = normalized
+    return results
+
+
+def fetch_hourly_forecasts(
+    coordinates: Sequence[tuple[float, float]],
+    *,
+    forecast_days: int = DEFAULT_FORECAST_DAYS,
+) -> dict[tuple[float, float], dict[str, Any]]:
+    """Fetch hourly weather forecasts for a sequence of (lat, lon) points.
+
+    Deduplicates coordinates at ~1.1 km grid precision, caches results, and falls
+    back automatically to MET Norway if Open-Meteo rate-limits or times out.
+    """
+    coord_to_grid: dict[tuple[float, float], tuple[float, float]] = {}
+    unique_grid_keys: list[tuple[float, float]] = []
+    seen_grid: set[tuple[float, float]] = set()
+
+    for lat, lon in coordinates:
+        exact_key = _round_coord_key(lat, lon)
+        grid_key = _round_grid_key(lat, lon)
+        coord_to_grid[exact_key] = grid_key
+        if grid_key not in seen_grid:
+            seen_grid.add(grid_key)
+            unique_grid_keys.append(grid_key)
+
+    grid_forecasts: dict[tuple[float, float], dict[str, Any]] = {}
+    uncached_grid_keys: list[tuple[float, float]] = []
+
+    for grid_key in unique_grid_keys:
+        cache_key = f"weather:{forecast_days}:{grid_key[0]:.2f},{grid_key[1]:.2f}"
+        cached = cache.get(cache_key)
+        if cached is not None:
+            grid_forecasts[grid_key] = cached
+        else:
+            uncached_grid_keys.append(grid_key)
+
+    if uncached_grid_keys:
+        fetched: dict[tuple[float, float], dict[str, Any]]
+        try:
+            fetched = _fetch_from_open_meteo(uncached_grid_keys, forecast_days)
+        except ExternalServiceError as exc:
+            if exc.status_code in (429, 502, 504):
+                logger.warning(
+                    "Open-Meteo failed (%s); falling back to MET Norway for %d grid point(s)",
+                    exc.code,
+                    len(uncached_grid_keys),
+                )
+                fetched = _fetch_from_met_norway(uncached_grid_keys)
+            else:
+                raise
+
+        for grid_key, normalized in fetched.items():
+            grid_forecasts[grid_key] = normalized
+            cache_key = f"weather:{forecast_days}:{grid_key[0]:.2f},{grid_key[1]:.2f}"
             cache.set(cache_key, normalized, timeout=WEATHER_CACHE_TTL_SECONDS)
 
-    logger.info(
-        "Weather forecast resolved for %d unique coordinate(s) (%d fetched live)",
-        len(unique_keys),
-        len(uncached_keys),
-    )
-    return forecasts
+        logger.info(
+            "Weather forecast resolved for %d checkpoint coord(s) (%d unique grid cells fetched live)",
+            len(coord_to_grid),
+            len(uncached_grid_keys),
+        )
+
+    return {
+        exact_key: grid_forecasts[grid_key]
+        for exact_key, grid_key in coord_to_grid.items()
+        if grid_key in grid_forecasts
+    }
 
 
 def lookup_checkpoint_forecast(
@@ -232,7 +367,10 @@ def lookup_checkpoint_forecast(
     lon: float,
 ) -> dict[str, Any] | None:
     """Retrieve the normalized forecast entry matching a checkpoint's coordinates."""
-    return forecasts_by_coord.get(_round_coord_key(lat, lon))
+    exact_key = _round_coord_key(lat, lon)
+    if exact_key in forecasts_by_coord:
+        return forecasts_by_coord[exact_key]
+    return forecasts_by_coord.get(_round_grid_key(lat, lon))
 
 
 def extract_weather_at_time(

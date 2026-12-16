@@ -233,3 +233,40 @@ class WeatherProviderTests(SimpleTestCase):
         self.assertIsNone(timeline["risk_scores"][0])
         # Hour 1: wind 40 mph with 45,000 lb load -> Severe
         self.assertEqual(timeline["risk_levels"][1], "Severe")
+
+    @patch("routing.services.http_client.requests.request")
+    def test_open_meteo_rate_limit_falls_back_to_met_norway(self, mock_request):
+        start = datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc)
+        met_payload = {
+            "properties": {
+                "timeseries": [
+                    {
+                        "time": start.strftime("%Y-%m-%dT%H:00:00Z"),
+                        "data": {
+                            "instant": {
+                                "details": {
+                                    "wind_speed": 10.0,  # ~22.37 mph
+                                    "air_temperature": 0.0,  # 32.0 F
+                                }
+                            },
+                            "next_1_hours": {
+                                "summary": {"symbol_code": "heavysnow"},
+                                "details": {"precipitation_amount": 5.08},  # 0.20 in liquid -> ~2.0 in snow
+                            },
+                        },
+                    }
+                ]
+            }
+        }
+        mock_request.side_effect = [
+            _mock_response(429, {"reason": "rate limit"}),
+            _mock_response(200, met_payload),
+        ]
+
+        forecasts = fetch_hourly_forecasts([(41.88, -87.63)])
+        weather = extract_weather_at_time(forecasts[(41.88, -87.63)], start)
+        self.assertIsNotNone(weather)
+        self.assertAlmostEqual(weather["wind_mph"], 22.37, places=2)
+        self.assertAlmostEqual(weather["temp_f"], 32.0, places=1)
+        self.assertAlmostEqual(weather["snow_in_hr"], 2.0, places=2)
+        self.assertEqual(weather["rain_in_hr"], 0.0)

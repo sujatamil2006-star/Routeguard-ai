@@ -69,6 +69,7 @@ def request_json(
     *,
     params: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
     timeout: float | None = None,
     service_name: str = "External API",
 ) -> Any:
@@ -85,6 +86,7 @@ def request_json(
             url=url,
             params=params,
             json=json_body,
+            headers=headers,
             timeout=effective_timeout,
         )
     except requests.Timeout as exc:
