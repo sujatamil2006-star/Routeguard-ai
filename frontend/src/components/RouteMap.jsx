@@ -500,14 +500,14 @@ export default function RouteMap({
     if (!snap) return;
 
     const popupNode = buildPopupElement(cp, snap, timeMode, forecastHour);
-    popupRef.current = new Popup({ offset: 12, closeOnClick: false })
+    popupRef.current = new Popup({ offset: 12, closeOnClick: false, maxWidth: "260px" })
       .setLngLat([cp.lon, cp.lat])
       .setDOMContent(popupNode)
       .addTo(map);
   }, [mapReady, selectedRoute, selectedCheckpointIndex, timeMode, forecastHour]);
 
   return (
-    <div className="relative h-[430px] w-full overflow-hidden rounded-xl border border-slate-200 bg-slate-100 shadow-sm lg:h-[500px]">
+    <div className="relative h-[340px] w-full overflow-hidden rounded-xl border border-slate-200 bg-slate-100 shadow-sm sm:h-[430px] lg:h-[500px]">
       <div ref={containerRef} className="h-full w-full" />
 
       {routes.length > 0 && (

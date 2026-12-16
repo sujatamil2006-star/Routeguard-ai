@@ -89,8 +89,11 @@ export default function ForecastSlider({
             }}
             className="h-2 w-full cursor-pointer appearance-none rounded-lg bg-slate-200 accent-sky-600"
           />
-          <div className="mt-1 flex justify-between text-[11px] font-medium text-slate-400">
-            <span>0h (Departure)</span>
+          <div className="mt-1 flex justify-between gap-2 text-[11px] font-medium text-slate-400">
+            <span>
+              <span className="sm:hidden">0h</span>
+              <span className="hidden sm:inline">0h (Departure)</span>
+            </span>
             <span>+12h</span>
             <span>+24h</span>
             <span>+36h</span>

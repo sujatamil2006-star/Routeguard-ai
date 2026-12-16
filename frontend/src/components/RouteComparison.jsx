@@ -26,7 +26,7 @@ export default function RouteComparison({
             travel time.
           </p>
         </div>
-        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
+        <span className="shrink-0 whitespace-nowrap rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
           {routes.length} Route{routes.length === 1 ? "" : "s"}
         </span>
       </div>

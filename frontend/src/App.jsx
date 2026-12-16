@@ -63,6 +63,7 @@ export default function App() {
   const [heatmapMetric, setHeatmapMetric] = useState("risk");
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -189,6 +190,7 @@ export default function App() {
       setSelectedCheckpointIndex(pickInitialCheckpointIndex(bestRoute));
       setTimeMode("eta");
       setForecastHour(0);
+      setMobileMenuOpen(false);
 
       if (result.analysis_id) {
         const url = new URL(window.location.href);
@@ -197,6 +199,7 @@ export default function App() {
       }
     } catch (err) {
       setErrorMessage(extractApiErrorMessage(err));
+      setMobileMenuOpen(false);
     } finally {
       setIsLoading(false);
     }
@@ -210,6 +213,8 @@ export default function App() {
     <DashboardLayout
       headerSubtitle={headerSubtitle}
       backendStatus={backendStatus}
+      mobileMenuOpen={mobileMenuOpen}
+      onMobileMenuOpenChange={setMobileMenuOpen}
       sidebarContent={
         <>
           <TripForm
@@ -311,6 +316,13 @@ export default function App() {
             in the sidebar to compare three live route alternatives, inspect
             weather checkpoints, and scrub the 48-hour corridor heatmap.
           </p>
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            className="mt-4 inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-xs hover:bg-sky-400 lg:hidden"
+          >
+            Open Trip Planner
+          </button>
         </div>
       )}
     </DashboardLayout>
